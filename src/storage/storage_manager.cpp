@@ -1,6 +1,7 @@
 #include "storage/storage_manager.h"
 
 #include "catalog/catalog.h"
+#include "catalog/catalog_entry/constraint_catalog_entry.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "common/arrow/arrow.h"
@@ -10,6 +11,7 @@
 #include "common/partition_routing_hook.h"
 #include "common/random_engine.h"
 #include "common/serializer/in_mem_file_writer.h"
+#include "common/string_utils.h"
 #include "main/attached_database.h"
 #include "main/client_context.h"
 #include "main/database.h"
@@ -21,6 +23,7 @@
 #include "storage/index/art_index.h"
 #include "storage/partition_storage_registry.h"
 #include "storage/storage_utils.h"
+#include "storage/storage_version_info.h"
 #include "storage/table/arrow_node_table.h"
 #include "storage/table/arrow_rel_table.h"
 #include "storage/table/arrow_table_support.h"
@@ -76,6 +79,7 @@ StorageManager::StorageManager(const std::string& databasePath, bool readOnly, b
     // (with CREATE_IF_NOT_EXISTS) when a checkpoint starts via acquireCheckpointLocks().
     registerIndexType(PrimaryKeyIndex::getIndexType());
     registerIndexType(ArtPrimaryKeyIndex::getIndexType());
+    registerIndexType(ArtPrimaryKeyIndex::getUniqueIndexType());
 }
 
 StorageManager::~StorageManager() {
@@ -498,6 +502,7 @@ bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& cat
         }
     }
     lck.unlock();
+    hasChanges = checkpointConstraintIndexes(context, catalog, pageAllocator) || hasChanges;
     reclaimDroppedIndexes();
     reclaimDroppedTables(catalog);
     // Remove partition children (and their files) whose catalog entry is gone. Only the main
@@ -563,6 +568,7 @@ bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& cat
         }
     }
     lck.unlock();
+    hasChanges = checkpointConstraintIndexes(context, catalog, pageAllocator) || hasChanges;
     reclaimDroppedIndexes();
     reclaimDroppedTables(catalog);
     // See the other overload: registry sweeps are main-storage-manager only.
@@ -622,6 +628,9 @@ void StorageManager::finalizeCheckpoint(main::ClientContext& context) {
     for (auto& [id, table] : tables) {
         table->finalizeCheckpoint(context);
     }
+    std::unique_lock cLck{constraintIndexesMtx};
+    droppedConstraintIndexes.clear();
+    hasConstraintIndexChanges = false;
 }
 
 void StorageManager::rollbackCheckpoint(const Catalog& catalog, main::ClientContext* context) {
@@ -653,7 +662,131 @@ void StorageManager::rollbackCheckpoint(const Catalog& catalog, main::ClientCont
         }
         tables.at(tableEntry->getTableID())->rollbackCheckpoint();
     }
+    {
+        std::unique_lock cLck{constraintIndexesMtx};
+        for (auto& [_, index] : constraintIndexes) {
+            index->rollbackCheckpoint();
+        }
+    }
     dataFH->getPageManager()->rollbackCheckpoint();
+}
+
+ArtPrimaryKeyIndex* StorageManager::getConstraintIndex(const std::string& constraintName) const {
+    std::shared_lock lck{constraintIndexesMtx};
+    const auto key = StringUtils::getUpper(constraintName);
+    const auto it = constraintIndexes.find(key);
+    return it == constraintIndexes.end() ? nullptr : it->second.get();
+}
+
+void StorageManager::addConstraintIndex(const std::string& constraintName,
+    std::unique_ptr<ArtPrimaryKeyIndex> index) {
+    std::unique_lock lck{constraintIndexesMtx};
+    const auto key = StringUtils::getUpper(constraintName);
+    if (auto it = constraintIndexes.find(key); it != constraintIndexes.end()) {
+        droppedConstraintIndexes.push_back(std::move(it->second));
+        constraintIndexes.erase(it);
+    }
+    constraintIndexes.emplace(key, std::move(index));
+    hasConstraintIndexChanges = true;
+}
+
+std::unique_ptr<ArtPrimaryKeyIndex> StorageManager::detachConstraintIndex(
+    const std::string& constraintName) {
+    std::unique_lock lck{constraintIndexesMtx};
+    const auto key = StringUtils::getUpper(constraintName);
+    auto it = constraintIndexes.find(key);
+    if (it == constraintIndexes.end()) {
+        return nullptr;
+    }
+    auto detached = std::move(it->second);
+    constraintIndexes.erase(it);
+    hasConstraintIndexChanges = true;
+    return detached;
+}
+
+void StorageManager::parkDroppedConstraintIndex(std::unique_ptr<ArtPrimaryKeyIndex> index) {
+    if (index == nullptr) {
+        return;
+    }
+    std::unique_lock lck{constraintIndexesMtx};
+    droppedConstraintIndexes.push_back(std::move(index));
+    hasConstraintIndexChanges = true;
+}
+
+bool StorageManager::checkpointConstraintIndexes(main::ClientContext* context,
+    const Catalog& catalog, PageAllocator& pageAllocator) {
+    std::unique_lock lck{constraintIndexesMtx};
+    bool changed = hasConstraintIndexChanges;
+    for (auto it = constraintIndexes.begin(); it != constraintIndexes.end();) {
+        if (!catalog.containsConstraint(&DUMMY_CHECKPOINT_TRANSACTION, it->second->getName())) {
+            droppedConstraintIndexes.push_back(std::move(it->second));
+            it = constraintIndexes.erase(it);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& dropped : droppedConstraintIndexes) {
+        dropped->reclaimStorage(pageAllocator);
+        changed = true;
+    }
+    for (auto& [_, index] : constraintIndexes) {
+        if (index->isDirty()) {
+            index->checkpoint(context, pageAllocator, *shadowFile);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void StorageManager::serializeConstraintIndexes(const Catalog& catalog,
+    const Transaction* transaction, Serializer& ser) const {
+    auto constraintEntries = catalog.getConstraintEntries(transaction);
+    std::sort(constraintEntries.begin(), constraintEntries.end(), [](const auto* a, const auto* b) {
+        return a->getConstraintName() < b->getConstraintName();
+    });
+    std::shared_lock lck{constraintIndexesMtx};
+    std::vector<std::pair<std::string, const ArtPrimaryKeyIndex*>> toSerialize;
+    toSerialize.reserve(constraintEntries.size());
+    for (const auto* entry : constraintEntries) {
+        const auto key = StringUtils::getUpper(entry->getConstraintName());
+        if (const auto it = constraintIndexes.find(key); it != constraintIndexes.end()) {
+            toSerialize.emplace_back(entry->getConstraintName(), it->second.get());
+        }
+    }
+    ser.writeDebuggingInfo("num_constraint_indexes");
+    ser.write<uint64_t>(toSerialize.size());
+    for (const auto& [name, index] : toSerialize) {
+        ser.write<std::string>(name);
+        index->serialize(ser);
+    }
+}
+
+void StorageManager::deserializeConstraintIndexes(main::ClientContext* context,
+    Deserializer& deSer) {
+    std::string key;
+    deSer.validateDebuggingInfo(key, "num_constraint_indexes");
+    uint64_t numConstraintIndexes = 0;
+    deSer.deserializeValue<uint64_t>(numConstraintIndexes);
+    std::unique_lock lck{constraintIndexesMtx};
+    constraintIndexes.clear();
+    for (uint64_t i = 0; i < numConstraintIndexes; ++i) {
+        std::string name;
+        deSer.deserializeValue<std::string>(name);
+        auto indexInfo = IndexInfo::deserialize(deSer);
+        uint64_t storageInfoSize = 0;
+        deSer.deserializeValue<uint64_t>(storageInfoSize);
+        auto storageInfoBuffer = std::make_unique<uint8_t[]>(storageInfoSize);
+        if (storageInfoSize > 0) {
+            deSer.read(storageInfoBuffer.get(), storageInfoSize);
+        }
+        auto loaded = ArtPrimaryKeyIndex::load(context, this, std::move(indexInfo),
+            std::span<uint8_t>(storageInfoBuffer.get(), storageInfoSize));
+        auto artIndex = std::unique_ptr<ArtPrimaryKeyIndex>(
+            dynamic_cast_checked<ArtPrimaryKeyIndex*>(loaded.release()));
+        artIndex->clearDirty();
+        constraintIndexes.emplace(StringUtils::getUpper(name), std::move(artIndex));
+    }
 }
 
 std::optional<std::reference_wrapper<const IndexType>> StorageManager::getIndexType(
@@ -709,6 +842,7 @@ void StorageManager::serialize(const Catalog& catalog, main::ClientContext* cont
             tables.at(info.oid)->serialize(ser);
         }
     }
+    serializeConstraintIndexes(catalog, &DUMMY_CHECKPOINT_TRANSACTION, ser);
 }
 
 void StorageManager::serialize(const Catalog& catalog, const Transaction& snapshotTxn,
@@ -755,6 +889,7 @@ void StorageManager::serialize(const Catalog& catalog, const Transaction& snapsh
             tables.at(info.oid)->serialize(ser);
         }
     }
+    serializeConstraintIndexes(catalog, &snapshotTxn, ser);
 }
 
 void StorageManager::deserialize(main::ClientContext* context, const Catalog* catalog,
@@ -857,6 +992,9 @@ void StorageManager::deserialize(main::ClientContext* context, const Catalog* ca
             }
             tables.at(info.oid)->deserialize(context, this, deSer);
         }
+    }
+    if (deSer.getStorageVersion() >= StorageVersionInfo::STORAGE_VERSION_54) {
+        deserializeConstraintIndexes(context, deSer);
     }
 }
 

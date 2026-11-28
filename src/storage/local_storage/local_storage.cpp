@@ -3,9 +3,12 @@
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "common/exception/catalog.h"
+#include "common/exception/runtime.h"
+#include "common/string_utils.h"
 #include "main/client_context.h"
 #include "main/database.h"
 #include "main/database_manager.h"
+#include "storage/index/art_index.h"
 #include "storage/local_storage/local_node_table.h"
 #include "storage/local_storage/local_rel_table.h"
 #include "storage/local_storage/local_table.h"
@@ -201,7 +204,225 @@ void LocalStorage::retainOptimisticAllocations(StorageManager* sm, const NodeGro
     nodeGroup.reclaimStorage(retainer);
 }
 
+LocalConstraintDelta::LocalConstraintDelta() = default;
+LocalConstraintDelta::~LocalConstraintDelta() = default;
+LocalConstraintDelta::LocalConstraintDelta(LocalConstraintDelta&&) noexcept = default;
+LocalConstraintDelta& LocalConstraintDelta::operator=(LocalConstraintDelta&&) noexcept = default;
+
+ConstraintDDLUndoEntry::ConstraintDDLUndoEntry(Action action, StorageManager* storageManager,
+    std::string constraintName, std::unique_ptr<ArtPrimaryKeyIndex> detachedIndex)
+    : action{action}, storageManager{storageManager}, constraintName{std::move(constraintName)},
+      detachedIndex{std::move(detachedIndex)} {}
+ConstraintDDLUndoEntry::~ConstraintDDLUndoEntry() = default;
+ConstraintDDLUndoEntry::ConstraintDDLUndoEntry(ConstraintDDLUndoEntry&&) noexcept = default;
+ConstraintDDLUndoEntry& ConstraintDDLUndoEntry::operator=(
+    ConstraintDDLUndoEntry&&) noexcept = default;
+
+static std::string keyBytesToString(const std::vector<uint8_t>& key) {
+    return std::string(reinterpret_cast<const char*>(key.data()), key.size());
+}
+
+static std::vector<uint8_t> stringToKeyBytes(const std::string& key) {
+    return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(key.data()),
+        reinterpret_cast<const uint8_t*>(key.data()) + key.size());
+}
+
+bool LocalStorage::constraintKeyExistsInDelta(StorageManager* sm, const std::string& constraintName,
+    const std::vector<uint8_t>& key, bool& deletedInTxn) const {
+    deletedInTxn = false;
+    std::lock_guard lck{constraintMtx};
+    const LocalConstraintKey mapKey{sm, StringUtils::getUpper(constraintName)};
+    const auto it = constraintDeltas.find(mapKey);
+    if (it == constraintDeltas.end()) {
+        return false;
+    }
+    const auto& delta = it->second;
+    const auto keyStr = keyBytesToString(key);
+    if (delta.insertedKeys.contains(keyStr)) {
+        return true;
+    }
+    if (delta.bulkInsertedKeys && delta.bulkInsertedKeys->containsKey(key)) {
+        return true;
+    }
+    deletedInTxn = delta.deletedCommittedKeys.contains(keyStr);
+    return false;
+}
+
+bool LocalStorage::checkAndRecordConstraintKey(StorageManager* sm,
+    const std::string& constraintName, const ArtPrimaryKeyIndex* committedIndex,
+    const std::vector<uint8_t>& key, bool isBulk) {
+    std::lock_guard lck{constraintMtx};
+    const LocalConstraintKey mapKey{sm, StringUtils::getUpper(constraintName)};
+    auto& delta = constraintDeltas[mapKey];
+    if (delta.constraintName.empty()) {
+        delta.constraintName = constraintName;
+    }
+    const auto keyStr = keyBytesToString(key);
+    if (delta.insertedKeys.contains(keyStr)) {
+        return false;
+    }
+    if (delta.bulkInsertedKeys && delta.bulkInsertedKeys->containsKey(key)) {
+        return false;
+    }
+    if (!delta.deletedCommittedKeys.contains(keyStr) && committedIndex != nullptr &&
+        committedIndex->containsKey(key)) {
+        return false;
+    }
+    if (isBulk) {
+        if (!delta.bulkInsertedKeys) {
+            delta.bulkInsertedKeys =
+                ArtPrimaryKeyIndex::createUniqueConstraintIndex(constraintName, INVALID_TABLE_ID);
+        }
+        return delta.bulkInsertedKeys->insertUniqueKey(key);
+    }
+    delta.insertedKeys.insert(keyStr);
+    return true;
+}
+
+void LocalStorage::recordConstraintInsert(StorageManager* sm, const std::string& constraintName,
+    const std::vector<uint8_t>& key) {
+    std::lock_guard lck{constraintMtx};
+    const LocalConstraintKey mapKey{sm, StringUtils::getUpper(constraintName)};
+    auto& delta = constraintDeltas[mapKey];
+    if (delta.constraintName.empty()) {
+        delta.constraintName = constraintName;
+    }
+    delta.insertedKeys.insert(keyBytesToString(key));
+}
+
+void LocalStorage::recordConstraintDelete(StorageManager* sm, const std::string& constraintName,
+    const std::vector<uint8_t>& key) {
+    std::lock_guard lck{constraintMtx};
+    const LocalConstraintKey mapKey{sm, StringUtils::getUpper(constraintName)};
+    auto& delta = constraintDeltas[mapKey];
+    if (delta.constraintName.empty()) {
+        delta.constraintName = constraintName;
+    }
+    auto keyStr = keyBytesToString(key);
+    if (delta.insertedKeys.erase(keyStr) > 0) {
+        return;
+    }
+    if (delta.bulkInsertedKeys && delta.bulkInsertedKeys->eraseUniqueKey(key)) {
+        return;
+    }
+    delta.deletedCommittedKeys.insert(std::move(keyStr));
+}
+
+void LocalStorage::registerCreatedConstraintIndex(StorageManager* sm,
+    const std::string& constraintName, std::unique_ptr<ArtPrimaryKeyIndex> index) {
+    std::lock_guard lck{constraintMtx};
+    const LocalConstraintKey mapKey{sm, StringUtils::getUpper(constraintName)};
+    constraintDeltas.erase(mapKey);
+    sm->addConstraintIndex(constraintName, std::move(index));
+    constraintDDLUndoLog.push_back(ConstraintDDLUndoEntry{
+        ConstraintDDLUndoEntry::Action::REMOVE_ON_ROLLBACK, sm, constraintName, nullptr});
+}
+
+void LocalStorage::detachConstraintIndexForDrop(StorageManager* sm,
+    const std::string& constraintName) {
+    std::lock_guard lck{constraintMtx};
+    const LocalConstraintKey mapKey{sm, StringUtils::getUpper(constraintName)};
+    constraintDeltas.erase(mapKey);
+    auto detached = sm->detachConstraintIndex(constraintName);
+    if (detached != nullptr) {
+        constraintDDLUndoLog.push_back(
+            ConstraintDDLUndoEntry{ConstraintDDLUndoEntry::Action::RESTORE_ON_ROLLBACK, sm,
+                constraintName, std::move(detached)});
+    }
+}
+
+void LocalStorage::replaceConstraintIndex(StorageManager* sm, const std::string& constraintName,
+    std::unique_ptr<ArtPrimaryKeyIndex> newIndex) {
+    detachConstraintIndexForDrop(sm, constraintName);
+    registerCreatedConstraintIndex(sm, constraintName, std::move(newIndex));
+}
+
+void LocalStorage::validateConstraintDeltasBeforeCommit() const {
+    auto* transaction = transaction::Transaction::Get(clientContext);
+    if (transaction != nullptr && transaction->isRecovery()) {
+        return;
+    }
+    std::lock_guard lck{constraintMtx};
+    for (const auto& [key, delta] : constraintDeltas) {
+        auto* committedIndex = key.storageManager->getConstraintIndex(delta.constraintName);
+        if (committedIndex == nullptr) {
+            continue;
+        }
+        for (const auto& kStr : delta.insertedKeys) {
+            if (delta.deletedCommittedKeys.contains(kStr)) {
+                continue;
+            }
+            if (committedIndex->containsKey(stringToKeyBytes(kStr))) {
+                throw common::RuntimeException(std::format(
+                    "Unique constraint {} violated: duplicate key.", delta.constraintName));
+            }
+        }
+        if (delta.bulkInsertedKeys) {
+            delta.bulkInsertedKeys->forEachKey([&](const std::vector<uint8_t>& kBytes) {
+                if (delta.deletedCommittedKeys.contains(keyBytesToString(kBytes))) {
+                    return;
+                }
+                if (committedIndex->containsKey(kBytes)) {
+                    throw common::RuntimeException(std::format(
+                        "Unique constraint {} violated: duplicate key.", delta.constraintName));
+                }
+            });
+        }
+    }
+}
+
+void LocalStorage::applyConstraintDeltasOnCommit() {
+    std::lock_guard lck{constraintMtx};
+    for (auto& [key, delta] : constraintDeltas) {
+        auto* committedIndex = key.storageManager->getConstraintIndex(delta.constraintName);
+        if (committedIndex == nullptr) {
+            continue;
+        }
+        for (const auto& kStr : delta.deletedCommittedKeys) {
+            committedIndex->eraseUniqueKey(stringToKeyBytes(kStr));
+        }
+        for (const auto& kStr : delta.insertedKeys) {
+            committedIndex->insertUniqueKey(stringToKeyBytes(kStr));
+        }
+        if (delta.bulkInsertedKeys) {
+            if (committedIndex->isEmpty()) {
+                committedIndex->stealTreeFrom(*delta.bulkInsertedKeys);
+            } else {
+                delta.bulkInsertedKeys->forEachKey([&](const std::vector<uint8_t>& kBytes) {
+                    committedIndex->insertUniqueKey(kBytes);
+                });
+            }
+        }
+    }
+    constraintDeltas.clear();
+    for (auto& entry : constraintDDLUndoLog) {
+        if (entry.action == ConstraintDDLUndoEntry::Action::RESTORE_ON_ROLLBACK &&
+            entry.detachedIndex != nullptr) {
+            entry.storageManager->parkDroppedConstraintIndex(std::move(entry.detachedIndex));
+        }
+    }
+    constraintDDLUndoLog.clear();
+}
+
+void LocalStorage::rollbackConstraintChanges() {
+    std::lock_guard lck{constraintMtx};
+    constraintDeltas.clear();
+    for (auto it = constraintDDLUndoLog.rbegin(); it != constraintDDLUndoLog.rend(); ++it) {
+        if (it->action == ConstraintDDLUndoEntry::Action::REMOVE_ON_ROLLBACK) {
+            it->storageManager->detachConstraintIndex(it->constraintName);
+        } else if (it->detachedIndex != nullptr) {
+            it->storageManager->addConstraintIndex(it->constraintName,
+                std::move(it->detachedIndex));
+        }
+    }
+    constraintDDLUndoLog.clear();
+}
+
 void LocalStorage::commit() {
+    // Re-check all staged UNIQUE constraint insertions against the latest committed ART indexes
+    // under the commit publication lock before mutating committed table storage. A concurrent
+    // writer conflict aborts cleanly with zero partial state applied.
+    validateConstraintDeltasBeforeCommit();
     auto transaction = transaction::Transaction::Get(clientContext);
     for (auto& [key, localTable] : tables) {
         if (localTable->getTableType() == TableType::NODE) {
@@ -244,9 +465,11 @@ void LocalStorage::commit() {
     for (auto& optimisticAllocator : optimisticAllocators) {
         optimisticAllocator->commit();
     }
+    applyConstraintDeltasOnCommit();
 }
 
 void LocalStorage::rollback() {
+    rollbackConstraintChanges();
     auto mm = MemoryManager::Get(clientContext);
     for (auto& [_, localTable] : tables) {
         localTable->clear(*mm);

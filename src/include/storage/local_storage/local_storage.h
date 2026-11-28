@@ -1,7 +1,10 @@
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "common/copy_constructors.h"
 #include "storage/local_storage/local_table.h"
@@ -15,7 +18,9 @@ namespace transaction {
 class TransactionManager;
 } // namespace transaction
 namespace storage {
+class ArtPrimaryKeyIndex;
 class NodeGroup;
+class StorageManager;
 // Local tables are keyed by their owning catalog as well as their table ID: table IDs are
 // per-catalog, so a transaction touching several graphs can hold uncommitted state for
 // same-ID tables in different catalogs.
@@ -30,6 +35,45 @@ struct LocalTableKeyHash {
         return std::hash<std::string>{}(key.ownerCatalogName) ^
                (std::hash<common::table_id_t>{}(key.tableID) << 1);
     }
+};
+
+struct LocalConstraintKey {
+    StorageManager* storageManager = nullptr;
+    std::string normalizedConstraintName;
+    bool operator==(const LocalConstraintKey&) const = default;
+};
+
+struct LocalConstraintKeyHash {
+    std::size_t operator()(const LocalConstraintKey& key) const {
+        return std::hash<const void*>{}(key.storageManager) ^
+               (std::hash<std::string>{}(key.normalizedConstraintName) << 1);
+    }
+};
+
+struct LocalConstraintDelta {
+    std::string constraintName;
+    std::unordered_set<std::string> insertedKeys;
+    std::unordered_set<std::string> deletedCommittedKeys;
+    std::unique_ptr<ArtPrimaryKeyIndex> bulkInsertedKeys;
+
+    LocalConstraintDelta();
+    ~LocalConstraintDelta();
+    LocalConstraintDelta(LocalConstraintDelta&&) noexcept;
+    LocalConstraintDelta& operator=(LocalConstraintDelta&&) noexcept;
+};
+
+struct ConstraintDDLUndoEntry {
+    enum class Action : uint8_t { REMOVE_ON_ROLLBACK, RESTORE_ON_ROLLBACK };
+    Action action;
+    StorageManager* storageManager = nullptr;
+    std::string constraintName;
+    std::unique_ptr<ArtPrimaryKeyIndex> detachedIndex;
+
+    ConstraintDDLUndoEntry(Action action, StorageManager* storageManager,
+        std::string constraintName, std::unique_ptr<ArtPrimaryKeyIndex> detachedIndex);
+    ~ConstraintDDLUndoEntry();
+    ConstraintDDLUndoEntry(ConstraintDDLUndoEntry&&) noexcept;
+    ConstraintDDLUndoEntry& operator=(ConstraintDDLUndoEntry&&) noexcept;
 };
 
 // Data structures in LocalStorage are not thread-safe.
@@ -63,6 +107,26 @@ public:
     void commit();
     void rollback();
 
+    // Transactional UNIQUE constraint delta & DDL maintenance.
+    bool constraintKeyExistsInDelta(StorageManager* sm, const std::string& constraintName,
+        const std::vector<uint8_t>& key, bool& deletedInTxn) const;
+    bool checkAndRecordConstraintKey(StorageManager* sm, const std::string& constraintName,
+        const ArtPrimaryKeyIndex* committedIndex, const std::vector<uint8_t>& key, bool isBulk);
+    void recordConstraintInsert(StorageManager* sm, const std::string& constraintName,
+        const std::vector<uint8_t>& key);
+    void recordConstraintDelete(StorageManager* sm, const std::string& constraintName,
+        const std::vector<uint8_t>& key);
+    void registerCreatedConstraintIndex(StorageManager* sm, const std::string& constraintName,
+        std::unique_ptr<ArtPrimaryKeyIndex> index);
+    void detachConstraintIndexForDrop(StorageManager* sm, const std::string& constraintName);
+    void replaceConstraintIndex(StorageManager* sm, const std::string& constraintName,
+        std::unique_ptr<ArtPrimaryKeyIndex> newIndex);
+
+private:
+    void validateConstraintDeltasBeforeCommit() const;
+    void applyConstraintDeltasOnCommit();
+    void rollbackConstraintChanges();
+
 private:
     main::ClientContext& clientContext;
     std::unordered_map<LocalTableKey, std::unique_ptr<LocalTable>, LocalTableKeyHash> tables;
@@ -73,6 +137,12 @@ private:
     std::mutex mtx;
     std::vector<std::unique_ptr<OptimisticAllocator>> optimisticAllocators;
     std::unordered_map<StorageManager*, OptimisticAllocator*> allocatorsByStorageManager;
+
+    // Transactional overlay and LIFO DDL undo log for ART-backed UNIQUE constraints.
+    mutable std::mutex constraintMtx;
+    std::unordered_map<LocalConstraintKey, LocalConstraintDelta, LocalConstraintKeyHash>
+        constraintDeltas;
+    std::vector<ConstraintDDLUndoEntry> constraintDDLUndoLog;
 };
 
 } // namespace storage
