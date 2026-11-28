@@ -1,9 +1,11 @@
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/catalog_entry.h"
+#include "catalog/catalog_entry/constraint_catalog_entry.h"
 #include "catalog/catalog_entry/index_catalog_entry.h"
 #include "main/client_context.h"
 #include "main/database.h"
 #include "main/database_manager.h"
+#include "storage/index/art_index.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
 #include "storage/wal/wal_replayer.h"
@@ -24,13 +26,36 @@ void WALReplayer::replayDropCatalogEntryRecord(const WALRecord& walRecord) const
     case CatalogEntryType::NODE_TABLE_ENTRY:
     case CatalogEntryType::REL_GROUP_ENTRY: {
         DASSERT(Catalog::Get(clientContext));
+        std::vector<std::string> droppedConstraintNames;
+        for (auto* constraint : catalog->getConstraintEntries(transaction, entryID)) {
+            droppedConstraintNames.push_back(constraint->getConstraintName());
+        }
         catalog->dropTableEntry(transaction, entryID);
+        if (!droppedConstraintNames.empty()) {
+            auto* storageManager = StorageManager::Get(clientContext);
+            for (const auto& name : droppedConstraintNames) {
+                storageManager->parkDroppedConstraintIndex(
+                    storageManager->detachConstraintIndex(name));
+            }
+        }
     } break;
     case CatalogEntryType::SEQUENCE_ENTRY: {
         catalog->dropSequence(transaction, entryID);
     } break;
     case CatalogEntryType::CONSTRAINT_ENTRY: {
+        std::string droppedConstraintName;
+        for (auto* constraint : catalog->getConstraintEntries(transaction)) {
+            if (constraint->getOID() == entryID) {
+                droppedConstraintName = constraint->getConstraintName();
+                break;
+            }
+        }
         catalog->dropConstraintByOID(transaction, entryID);
+        if (!droppedConstraintName.empty()) {
+            auto* storageManager = StorageManager::Get(clientContext);
+            storageManager->parkDroppedConstraintIndex(
+                storageManager->detachConstraintIndex(droppedConstraintName));
+        }
     } break;
     case CatalogEntryType::INDEX_ENTRY: {
         // Mirror the live DROP path, which removes the storage-side holder in

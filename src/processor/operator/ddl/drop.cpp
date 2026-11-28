@@ -1,6 +1,7 @@
 #include "processor/operator/ddl/drop.h"
 
 #include "catalog/catalog.h"
+#include "catalog/catalog_entry/constraint_catalog_entry.h"
 #include "catalog/catalog_entry/index_catalog_entry.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
@@ -16,6 +17,8 @@
 #include "parser/expression/parsed_literal_expression.h"
 #include "processor/execution_context.h"
 #include "storage/buffer_manager/memory_manager.h"
+#include "storage/index/art_index.h"
+#include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
 #include "transaction/transaction.h"
@@ -193,7 +196,24 @@ void Drop::dropTable(const main::ClientContext* context) {
     default:
         UNREACHABLE_CODE;
     }
+    std::vector<std::string> droppedConstraintNames;
+    for (auto* constraint : catalog->getConstraintEntries(transaction, entry->getTableID())) {
+        droppedConstraintNames.push_back(constraint->getConstraintName());
+    }
     catalog->dropTableEntryAndIndex(transaction, dropInfo.name);
+    if (!droppedConstraintNames.empty()) {
+        auto* storageManager = storage::StorageManager::Get(*context);
+        if (auto* localStorage = transaction->getLocalStorage()) {
+            for (const auto& name : droppedConstraintNames) {
+                localStorage->detachConstraintIndexForDrop(storageManager, name);
+            }
+        } else {
+            for (const auto& name : droppedConstraintNames) {
+                storageManager->parkDroppedConstraintIndex(
+                    storageManager->detachConstraintIndex(name));
+            }
+        }
+    }
     // Checked after the catalog change, as TransactionManager::addLocalWriter requires.
     auto* transactionManager = transaction::TransactionManager::Get(*context);
     for (auto tableID : storageTableIDs) {

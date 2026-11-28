@@ -401,7 +401,12 @@ void RelTable::insert(Transaction* transaction, TableInsertState& insertState) {
 
     DASSERT(transaction->getLocalStorage());
     const auto localTable = transaction->getLocalStorage()->getOrCreateLocalTable(*this);
-    localTable->insert(transaction, insertState);
+    const bool inserted = localTable->insert(transaction, insertState);
+    if (inserted) {
+        UniqueConstraintChecker::recordInsert(transaction->getClientContext(), this,
+            constraintInsertState.propertyVectors, &constraintInsertState.srcNodeIDVector,
+            &constraintInsertState.dstNodeIDVector);
+    }
     if (insertState.logToWAL && transaction->shouldLogToWAL()) {
         DASSERT(transaction->isWriteTransaction());
         const auto& relInsertState = insertState.cast<RelTableInsertState>();
@@ -448,6 +453,9 @@ bool RelTable::delete_(Transaction* transaction, TableDeleteState& deleteState) 
     const auto& relDeleteState = deleteState.cast<RelTableDeleteState>();
     DASSERT(relDeleteState.relIDVector.state->getSelVector().getSelSize() == 1);
     const auto relIDPos = relDeleteState.relIDVector.state->getSelVector()[0];
+    auto pendingConstraintDelete = UniqueConstraintChecker::prepareRelDelete(
+        transaction->getClientContext(), this, relDeleteState.srcNodeIDVector,
+        relDeleteState.dstNodeIDVector, relDeleteState.relIDVector);
     bool isDeleted = false;
     if (const auto relOffset = relDeleteState.relIDVector.readNodeOffset(relIDPos);
         relOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
@@ -465,6 +473,8 @@ bool RelTable::delete_(Transaction* transaction, TableDeleteState& deleteState) 
         }
     }
     if (isDeleted) {
+        UniqueConstraintChecker::commitPreparedDelete(transaction->getClientContext(),
+            std::move(pendingConstraintDelete));
         setHasChanges();
         if (deleteState.logToWAL && transaction->shouldLogToWAL()) {
             DASSERT(transaction->isWriteTransaction());
@@ -489,15 +499,19 @@ void RelTable::detachDelete(Transaction* transaction, RelTableDeleteState* delet
         directedRelData.size() == NUM_REL_DIRECTIONS ?
             getDirectedTableData(RelDirectionUtils::getOppositeDirection(direction)) :
             nullptr;
+    RelDetachDeleteConstraintHelper constraintHelper;
+    constraintHelper.init(transaction->getClientContext(), this, direction,
+        deleteState->dstNodeIDVector.state);
+    std::vector<column_id_t> readColIDs{NBR_ID_COLUMN_ID, REL_ID_COLUMN_ID};
+    std::vector<ValueVector*> readOutVecs{&deleteState->dstNodeIDVector, &deleteState->relIDVector};
+    constraintHelper.appendScanColumnsAndVectors(readColIDs, readOutVecs);
     auto relReadState =
         std::make_unique<RelTableScanState>(*memoryManager, &deleteState->srcNodeIDVector,
-            std::vector{&deleteState->dstNodeIDVector, &deleteState->relIDVector},
-            deleteState->dstNodeIDVector.state, true /*randomLookup*/);
-    relReadState->setToTable(transaction, this, {NBR_ID_COLUMN_ID, REL_ID_COLUMN_ID}, {},
-        direction);
+            std::move(readOutVecs), deleteState->dstNodeIDVector.state, true /*randomLookup*/);
+    relReadState->setToTable(transaction, this, std::move(readColIDs), {}, direction);
     initScanState(transaction, *relReadState);
     detachDeleteForCSRRels(transaction, tableData, reverseTableData, relReadState.get(),
-        deleteState);
+        deleteState, constraintHelper.active() ? &constraintHelper : nullptr);
     if (deleteState->logToWAL && transaction->shouldLogToWAL()) {
         DASSERT(transaction->isWriteTransaction());
         auto& wal = transaction->getLocalWAL();
@@ -536,6 +550,8 @@ void RelTable::detachDeleteBatch(Transaction* transaction, ValueVector& srcNodeI
             getDirectedTableData(RelDirectionUtils::getOppositeDirection(direction)) :
             nullptr;
     const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
+    RelDetachDeleteConstraintHelper constraintHelper;
+    constraintHelper.init(transaction->getClientContext(), this, direction, dstNodeIDVector.state);
 
     for (const auto srcNodeID : srcNodeIDs) {
         const auto srcState = std::make_shared<DataChunkState>();
@@ -544,11 +560,12 @@ void RelTable::detachDeleteBatch(Transaction* transaction, ValueVector& srcNodeI
         srcState->getSelVectorUnsafe().setSelSize(1);
         tempSrcNodeID.setValue(0, srcNodeID);
 
+        std::vector<column_id_t> readColIDs{NBR_ID_COLUMN_ID, REL_ID_COLUMN_ID};
+        std::vector<ValueVector*> readOutVecs{&dstNodeIDVector, &relIDVector};
+        constraintHelper.appendScanColumnsAndVectors(readColIDs, readOutVecs);
         auto relReadState = std::make_unique<RelTableScanState>(*memoryManager, &tempSrcNodeID,
-            std::vector{&dstNodeIDVector, &relIDVector}, dstNodeIDVector.state,
-            true /*randomLookup*/);
-        relReadState->setToTable(transaction, this, {NBR_ID_COLUMN_ID, REL_ID_COLUMN_ID}, {},
-            direction);
+            std::move(readOutVecs), dstNodeIDVector.state, true /*randomLookup*/);
+        relReadState->setToTable(transaction, this, std::move(readColIDs), {}, direction);
         initScanState(transaction, *relReadState);
 
         const auto relState = dstNodeIDVector.state.get();
@@ -568,15 +585,22 @@ void RelTable::detachDeleteBatch(Transaction* transaction, ValueVector& srcNodeI
                     DASSERT(localTable);
                     RelTableDeleteState localDeleteState{tempSrcNodeID, dstNodeIDVector,
                         relIDVector, direction};
-                    localTable->delete_(transaction, localDeleteState);
+                    if (localTable->delete_(transaction, localDeleteState) &&
+                        constraintHelper.active()) {
+                        constraintHelper.recordDeletedEdge(tempSrcNodeID, dstNodeIDVector, relIDPos,
+                            direction);
+                    }
                     continue;
                 }
-                [[maybe_unused]] const auto deleted =
-                    tableData->delete_(transaction, tempSrcNodeID, relIDVector);
+                const auto deleted = tableData->delete_(transaction, tempSrcNodeID, relIDVector);
                 if (reverseTableData) {
                     [[maybe_unused]] const auto reverseDeleted =
                         reverseTableData->delete_(transaction, dstNodeIDVector, relIDVector);
                     DASSERT(deleted == reverseDeleted);
+                }
+                if (deleted && constraintHelper.active()) {
+                    constraintHelper.recordDeletedEdge(tempSrcNodeID, dstNodeIDVector, relIDPos,
+                        direction);
                 }
             }
             relState->getSelVectorUnsafe().setToUnfiltered();
@@ -621,7 +645,7 @@ void RelTable::throwIfNodeHasRels(Transaction* transaction, RelDataDirection dir
 
 void RelTable::detachDeleteForCSRRels(Transaction* transaction, RelTableData* tableData,
     RelTableData* reverseTableData, RelTableScanState* relDataReadState,
-    RelTableDeleteState* deleteState) {
+    RelTableDeleteState* deleteState, const RelDetachDeleteConstraintHelper* constraintHelper) {
     const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
     const auto tempState = deleteState->dstNodeIDVector.state.get();
     while (scan(transaction, *relDataReadState)) {
@@ -644,15 +668,22 @@ void RelTable::detachDeleteForCSRRels(Transaction* transaction, RelTableData* ta
             const auto relOffset = deleteState->relIDVector.readNodeOffset(relIDPos);
             if (relOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
                 DASSERT(localTable);
-                localTable->delete_(transaction, *deleteState);
+                if (localTable->delete_(transaction, *deleteState) && constraintHelper != nullptr) {
+                    constraintHelper->recordDeletedEdge(deleteState->srcNodeIDVector,
+                        deleteState->dstNodeIDVector, relIDPos, deleteState->detachDeleteDirection);
+                }
                 continue;
             }
-            [[maybe_unused]] const auto deleted = tableData->delete_(transaction,
-                deleteState->srcNodeIDVector, deleteState->relIDVector);
+            const auto deleted = tableData->delete_(transaction, deleteState->srcNodeIDVector,
+                deleteState->relIDVector);
             if (reverseTableData) {
                 [[maybe_unused]] const auto reverseDeleted = reverseTableData->delete_(transaction,
                     deleteState->dstNodeIDVector, deleteState->relIDVector);
                 DASSERT(deleted == reverseDeleted);
+            }
+            if (deleted && constraintHelper != nullptr) {
+                constraintHelper->recordDeletedEdge(deleteState->srcNodeIDVector,
+                    deleteState->dstNodeIDVector, relIDPos, deleteState->detachDeleteDirection);
             }
         }
         tempState->getSelVectorUnsafe().setToUnfiltered();

@@ -434,6 +434,8 @@ std::string NodeBatchInsertPrintInfo::toString() const {
 void NodeBatchInsertSharedState::initTargetPKIndex(const ExecutionContext* context,
     NodeBatchInsertTarget& target) {
     auto* nodeTable = target.table;
+    target.startOffsetBeforeCopy =
+        nodeTable->getNumTotalRows(Transaction::Get(*context->clientContext));
     auto* pkIndex = nodeTable->tryGetPKIndex();
     if (!pkIndex) {
         if (nodeTable->tryGetPrimaryKeyIndex() != nullptr) {
@@ -993,6 +995,11 @@ void NodeBatchInsert::writeAndResetNodeGroup(transaction::Transaction* transacti
     }
 
     const auto nodeInfo = info->ptrCast<NodeBatchInsertInfo>();
+    if (!nodeSharedState->skipDuplicatePK) {
+        storage::UniqueConstraintChecker::checkAndRecordNodeBatchInsert(
+            transaction->getClientContext(), nodeTable, *nodeGroup, info->insertColumnIDs,
+            info->outputDataColumns, numRowsWritten);
+    }
     for (auto& indexHolder : nodeTable->getIndexes()) {
         if (!indexHolder.isLoaded()) {
             continue;
@@ -1070,12 +1077,15 @@ void NodeBatchInsert::finalize(ExecutionContext* context) {
             index.finalize(clientContext);
         }
     }
-    // UNIQUE constraints are validated once at the end of the load (rather than per row):
-    // a violation aborts the transaction and discards the whole COPY.
-    for (auto& sharedTarget : nodeSharedState->targets) {
-        if (sharedTarget.table != nullptr) {
-            storage::UniqueConstraintChecker::validateTableConstraints(clientContext,
-                sharedTarget.table);
+    // When IGNORE_ERRORS (skipDuplicatePK) is active, duplicate-PK rows were deleted during
+    // indexBuilder finalization above; validate only the surviving copied range now.
+    if (nodeSharedState->skipDuplicatePK) {
+        for (auto& sharedTarget : nodeSharedState->targets) {
+            if (sharedTarget.table != nullptr) {
+                storage::UniqueConstraintChecker::checkAndRecordNodeRangeInsert(clientContext,
+                    sharedTarget.table, sharedTarget.startOffsetBeforeCopy,
+                    sharedTarget.table->getNumTotalRows(transaction));
+            }
         }
     }
     // we want to flush all index errors before children call finalize

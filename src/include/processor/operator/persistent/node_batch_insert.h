@@ -89,6 +89,7 @@ struct NodeBatchInsertTarget {
     std::optional<IndexBuilder> globalIndexBuilder;
     std::unique_ptr<NoIndexPKValidator> noIndexPKValidator;
     bool usePrimaryKeyIndexCommitInsert = false;
+    common::offset_t startOffsetBeforeCopy = 0;
     std::unique_ptr<storage::InMemChunkedNodeGroup> sharedNodeGroup;
 };
 

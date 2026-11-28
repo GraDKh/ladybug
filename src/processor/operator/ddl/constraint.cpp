@@ -8,6 +8,8 @@
 #include "common/string_utils.h"
 #include "processor/execution_context.h"
 #include "storage/buffer_manager/memory_manager.h"
+#include "storage/index/art_index.h"
+#include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
 #include "storage/unique_constraint_checker.h"
 #include "transaction/transaction.h"
@@ -67,17 +69,19 @@ void CreateConstraint::executeInternal(ExecutionContext* context) {
         propertyIDs.push_back(tableEntry->getPropertyID(propertyName));
     }
     const auto parts = storage::UniqueConstraintChecker::resolveParts(tableEntry, propertyIDs);
-    if (info.isRelConstraint) {
-        storage::UniqueConstraintChecker::validateRelGroupNoDuplicates(clientContext, tableEntry,
-            parts, info.constraintName);
-    } else {
-        auto table = storage::StorageManager::Get(*clientContext)->getTable(info.tableID);
-        storage::UniqueConstraintChecker::validateNoDuplicates(clientContext, table, parts,
-            info.constraintName);
-    }
+    auto constraintArt =
+        storage::UniqueConstraintChecker::buildConstraintIndex(clientContext, tableEntry, parts,
+            info.constraintName, true /* includeUncommitted */, true /* failOnDuplicate */);
     auto entry = std::make_unique<ConstraintCatalogEntry>(info.constraintName, info.tableID,
         tableEntry->getName(), info.isRelConstraint, std::move(propertyIDs), info.propertyNames);
     catalog->createConstraint(transaction, std::move(entry));
+    auto* storageManager = storage::StorageManager::Get(*clientContext);
+    if (auto* localStorage = transaction->getLocalStorage()) {
+        localStorage->registerCreatedConstraintIndex(storageManager, info.constraintName,
+            std::move(constraintArt));
+    } else {
+        storageManager->addConstraintIndex(info.constraintName, std::move(constraintArt));
+    }
     appendMessage(std::format("Constraint {} has been created.", info.constraintName),
         memoryManager);
 }
@@ -103,6 +107,13 @@ void DropConstraint::executeInternal(ExecutionContext* context) {
         }
     }
     catalog->dropConstraint(transaction, info.constraintName);
+    auto* storageManager = storage::StorageManager::Get(*clientContext);
+    if (auto* localStorage = transaction->getLocalStorage()) {
+        localStorage->detachConstraintIndexForDrop(storageManager, info.constraintName);
+    } else {
+        storageManager->parkDroppedConstraintIndex(
+            storageManager->detachConstraintIndex(info.constraintName));
+    }
     appendMessage(std::format("Constraint {} has been dropped.", info.constraintName),
         memoryManager);
 }

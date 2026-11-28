@@ -69,24 +69,31 @@ Endpoint parts work in any position and mix freely with property parts.
 
 Constraints persist in their own catalog set with checkpoint and WAL replay support
 (storage version 52; files written by older versions open with an empty set).
+As of storage version 54, the ART indexes backing UNIQUE constraints persist alongside
+table metadata in `StorageManager` and are read lazily on disk (`ArtPageRangeReader`)
+until mutated; v52/v53 databases with existing constraints rebuild their ART indexes
+lazily on first write.
 `EXPORT DATABASE` re-emits them after tables/indexes; `IMPORT DATABASE` replays them.
 
-## Implementation notes (MVP limitations)
+## Implementation notes
 
-- Enforcement is **scan-based**: each check scans the table (one full scan per
-  single-row insert, one per `COPY`, one per `CREATE CONSTRAINT`), reading only
-  transaction-visible rows. Rel scans bind up to one vector (2048) of source nodes per
-  batch and stop at the first duplicate for point checks. Bulk single-row inserts are
-  slow; prefer `COPY FROM` for loads. A future index-backed implementation can replace
-  `storage/UniqueConstraintChecker` without touching the catalog entry shape.
-- Validation builds one in-memory key per row (`COPY`, `CREATE CONSTRAINT` success path)
-  in an `unordered_set` that the buffer manager does not track; very large constrained
-  tables can use significant heap during validation. Point checks (`CREATE`/`MERGE`)
-  stream and stop at the first match instead.
+- Enforcement is **ART-index-backed** (`storage/UniqueConstraintChecker` +
+  `ArtPrimaryKeyIndex` with `IndexConstraintType::UNIQUE`): each constraint (for a node
+  table or across all `(FROM, TO)` pair tables of a rel group) owns one committed ART
+  index in `StorageManager`, overlaid with a transaction-local delta in `LocalStorage`
+  for uncommitted inserts, deletes, detach-deletes, bulk `COPY`, and rollback.
+- Single-row writes (`CREATE`, `MERGE ... ON CREATE`) and deletes (`DELETE`,
+  `DETACH DELETE`) are $O(|key|)$ per constraint without scanning the table.
+- `COPY FROM` validates and stages only the newly copied rows into a bulk ART delta
+  (swapped into the committed ART in $O(1)$ on commit when the table was empty); any
+  violation aborts and rolls back the load without touching the committed ART.
+- `CREATE CONSTRAINT` builds the ART in a single pass over visible rows and fails fast
+  on the first duplicate.
 - NaN handling: identical NaN bit patterns conflict; NaN never equals anything else is
   not distinguished (documented divergence from `Value::operator==`, which is false
   for NaN).
-- Concurrent writers share the check-then-insert race of the existing PK path; the
-  second committer does not re-validate.
+- Concurrent writers (`enableMultiWrites=true`): uncommitted inserts are re-checked
+  against the committed ART under the commit publication lock before committed table
+  storage is mutated; a second committer with a conflicting key aborts cleanly.
 - Only `UNIQUE` is enforced. The catalog entry reserves `KEY` / `NOT NULL` / `CHECK`
   variants for later without changing persistence.
