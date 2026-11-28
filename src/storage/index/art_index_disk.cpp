@@ -148,6 +148,7 @@ void ArtPrimaryKeyIndex::checkpoint(main::ClientContext*, PageAllocator& pageAll
     auto& artStorageInfo = storageInfo->cast<ArtPrimaryKeyIndexStorageInfo>();
     checkpointRollbackTreePageRange = artStorageInfo.treePageRange;
     checkpointRollbackTreeSize = artStorageInfo.treeSize;
+    checkpointRollbackDirty = dirty;
     hasCheckpointRollbackState = true;
 
     const auto treeSize = calculateSerializedTreeSize(root);
@@ -167,6 +168,7 @@ void ArtPrimaryKeyIndex::checkpoint(main::ClientContext*, PageAllocator& pageAll
     diskTreePageRange = pageRange;
     diskTreeSize = treeSize;
     diskFileHandle = pageAllocator.getDataFH();
+    dirty = false;
 }
 
 void ArtPrimaryKeyIndex::rollbackCheckpoint() {
@@ -179,6 +181,7 @@ void ArtPrimaryKeyIndex::rollbackCheckpoint() {
     artStorageInfo.treeSize = checkpointRollbackTreeSize;
     diskTreePageRange = checkpointRollbackTreePageRange;
     diskTreeSize = checkpointRollbackTreeSize;
+    dirty = checkpointRollbackDirty;
     hasCheckpointRollbackState = false;
 }
 
